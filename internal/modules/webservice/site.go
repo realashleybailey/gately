@@ -415,6 +415,7 @@ type transportKey struct {
 	sendProxy    bool
 	disableKA    bool
 	h2c          bool
+	forceH1      bool
 	// proxy 为站点配置的后端代理设置（原样，update 在拨号时才解析）
 	proxy string
 }
@@ -426,10 +427,14 @@ type keyedTransport struct {
 }
 
 func newTransportKey(s Site, up *upstream) transportKey {
+	return newTransportKeyWithH1(s, up, false)
+}
+
+func newTransportKeyWithH1(s Site, up *upstream, forceH1 bool) transportKey {
 	return transportKey{
 		scheme: up.url.Scheme, host: up.url.Host, timeouts: s.Timeouts, insecure: s.InsecureSkipVerify,
 		sendProxy: s.SendProxyProtocol, disableKA: s.DisableKeepAlives, h2c: s.UpstreamH2C && up.url.Scheme == "http",
-		proxy: s.UpstreamProxy,
+		forceH1: forceH1, proxy: s.UpstreamProxy,
 	}
 }
 
@@ -438,14 +443,18 @@ func newTransportKey(s Site, up *upstream) transportKey {
 // 连接设置（transportKey）包含拨号地址、TLS、超时、PROXY 协议等全部影响连接的选项，设置相同的后端共用连接池不会串用连接；
 // 开启“使用访问域名作为 SNI”时 Transport 按请求 URL 的主机名（访问域名）分别维护连接，同样安全。
 func (h *siteHandler) transportFor(s Site, up *upstream) *http.Transport {
-	k := newTransportKey(s, up)
+	return h.transportForH1(s, up, false)
+}
+
+func (h *siteHandler) transportForH1(s Site, up *upstream, forceH1 bool) *http.Transport {
+	k := newTransportKeyWithH1(s, up, forceH1)
 	tr := h.shared[k]
 	if tr == nil {
 		if list := h.reuse[k]; len(list) > 0 {
 			tr = list[0]
 			h.reuse[k] = list[1:]
 		} else {
-			tr = newTransport(s, up)
+			tr = newTransportWithH1(s, up, forceH1)
 		}
 		if h.shared != nil {
 			h.shared[k] = tr
@@ -552,6 +561,10 @@ var sharedSessionCache = tls.NewLRUClientSessionCache(512)
 // newTransport 为一个后端创建连接池。每个后端独立一个 Transport：
 // 开启“使用访问域名作为 SNI”时请求 URL 的主机名会换成访问域名，独立的连接池保证连接不会被串用到别的后端。
 func newTransport(s Site, up *upstream) *http.Transport {
+	return newTransportWithH1(s, up, false)
+}
+
+func newTransportWithH1(s Site, up *upstream, forceH1 bool) *http.Transport {
 	dialer := &net.Dialer{Timeout: s.Timeouts.connect(), KeepAlive: 30 * time.Second}
 	// 实际拨号地址始终是后端配置的地址，与请求 URL 中的主机名无关
 	target := up.url.Host
@@ -565,7 +578,7 @@ func newTransport(s Site, up *upstream) *http.Transport {
 	tr := &http.Transport{
 		Proxy:             nil,
 		TLSClientConfig:   &tls.Config{InsecureSkipVerify: s.InsecureSkipVerify, ClientSessionCache: sharedSessionCache},
-		ForceAttemptHTTP2: !s.SendProxyProtocol,
+		ForceAttemptHTTP2: !s.SendProxyProtocol && !forceH1,
 		// 本机后端的并发可能很高，空闲连接上限放宽到与 nginx keepalive 常用值相当，减少突发时的重复建连
 		MaxIdleConnsPerHost: 256,
 		IdleConnTimeout:     90 * time.Second,
@@ -603,7 +616,12 @@ func newTransport(s Site, up *upstream) *http.Transport {
 			return c, nil
 		},
 	}
-	if s.UpstreamH2C && up.url.Scheme == "http" {
+	if forceH1 {
+		// 协议升级（WebSocket、DERP 等）需要走 HTTP/1.1，禁用 HTTP/2 ALPN 协商
+		var p http.Protocols
+		p.SetHTTP1(true)
+		tr.Protocols = &p
+	} else if s.UpstreamH2C && up.url.Scheme == "http" {
 		// 明文 HTTP/2：只对 http:// 后端生效；Protocols 不含 HTTP1 时 Transport 对 http:// 直接发 h2c 连接前言。
 		// 同一后端的全部请求复用一条 h2c 连接多路并发，DisableKeepAlives 时每个请求仍独占一条连接
 		var p http.Protocols
@@ -712,11 +730,18 @@ func (h *siteHandler) newProxy(s Site, p *pool, strip string) http.Handler {
 	for _, up := range p.ups {
 		tr := h.transportFor(s, up)
 		rt.trs[up] = tr
+		var h1 *http.Transport
 		if tr.Protocols != nil && !tr.Protocols.HTTP1() {
 			// 明文 HTTP/2 后端：协议升级请求另用 HTTP/1.1 连接（同一端口通常两种协议都接受，如 gRPC 服务旁的 WebSocket）
 			s1 := s
 			s1.UpstreamH2C = false
-			h1 := h.transportFor(s1, up)
+			h1 = h.transportFor(s1, up)
+		} else if up.url.Scheme == "https" && !s.SendProxyProtocol {
+			// HTTPS 后端默认尝试 HTTP/2；协议升级（如 WebSocket、DERP）只能走 HTTP/1.1，
+			// h2 Transport 遇到 Upgrade 请求会直接报 invalid Upgrade request header 并返回 502
+			h1 = h.transportForH1(s, up, true)
+		}
+		if h1 != nil {
 			if rt.h1 == nil {
 				rt.h1 = map[*upstream]*http.Transport{}
 			}

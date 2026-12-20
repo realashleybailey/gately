@@ -297,3 +297,61 @@ func TestH2CBackendWebSocketUpgrade(t *testing.T) {
 		t.Fatalf("升级后数据转发失败: %q", line)
 	}
 }
+
+// HTTPS 后端默认通过 ALPN 协商 HTTP/2，普通请求走 HTTP/2，而 Upgrade: DERP / WebSocket 等协议升级请求
+// 必须改走 HTTP/1.1 连接池，否则 http2 Transport 会直接拒绝 Upgrade 头并返回 502。
+func TestHTTPSBackendProtocolUpgrade(t *testing.T) {
+	srv := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		up := r.Header.Get("Upgrade")
+		if up == "" {
+			w.Header().Set("X-Backend-Proto", fmt.Sprint(r.ProtoMajor))
+			return
+		}
+		conn, brw, err := http.NewResponseController(w).Hijack()
+		if err != nil {
+			http.Error(w, err.Error(), http.StatusInternalServerError)
+			return
+		}
+		defer conn.Close()
+		_, _ = fmt.Fprintf(brw, "HTTP/1.1 101 Switching Protocols\r\nUpgrade: %s\r\nConnection: Upgrade\r\n\r\n", up)
+		_ = brw.Flush()
+		line, _ := brw.ReadString('\n')
+		_, _ = brw.WriteString("echo:" + line)
+		_ = brw.Flush()
+	}))
+	srv.EnableHTTP2 = true
+	srv.StartTLS()
+	defer srv.Close()
+
+	addr, _ := startRunner(t, Listener{Sites: []Site{{
+		Enable:             true,
+		Domains:            []string{"derp.test"},
+		Targets:            []string{srv.URL},
+		InsecureSkipVerify: true,
+	}}}, nil, nil)
+
+	if resp, _ := get(t, noRedirect(), addr, "derp.test", "/", nil); resp.StatusCode != 200 || resp.Header.Get("X-Backend-Proto") != "2" {
+		t.Fatalf("普通请求应经 HTTP/2 转发: %d proto=%s", resp.StatusCode, resp.Header.Get("X-Backend-Proto"))
+	}
+
+	for _, proto := range []string{"DERP", "websocket"} {
+		c, err := net.Dial("tcp", addr)
+		if err != nil {
+			t.Fatal(err)
+		}
+		_, _ = fmt.Fprintf(c, "GET /derp HTTP/1.1\r\nHost: derp.test\r\nUpgrade: %s\r\nConnection: Upgrade\r\n\r\n", proto)
+		br := bufio.NewReader(c)
+		resp, err := http.ReadResponse(br, nil)
+		if err != nil || resp.StatusCode != 101 {
+			c.Close()
+			t.Fatalf("Upgrade: %s 应改走 HTTP/1.1 返回 101: resp=%v err=%v", proto, resp, err)
+		}
+		_, _ = c.Write([]byte("hi-" + proto + "\n"))
+		_ = c.SetReadDeadline(time.Now().Add(3 * time.Second))
+		if line, _ := br.ReadString('\n'); line != "echo:hi-"+proto+"\n" {
+			c.Close()
+			t.Fatalf("Upgrade: %s 升级后数据转发失败: %q", proto, line)
+		}
+		c.Close()
+	}
+}
