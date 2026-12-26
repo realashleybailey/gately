@@ -36,30 +36,53 @@ type loginState struct {
 	Nonce    string `json:"n"`
 }
 
+// usedStateEntry 记录单次 state 的使用状态与结果，用于合并同一浏览器的并发重复回调。
+type usedStateEntry struct {
+	exp      time.Time
+	done     chan struct{}
+	once     sync.Once
+	ok       bool
+	token    string
+	tokenExp time.Time
+}
+
+func (e *usedStateEntry) finish(ok bool, token string, tokenExp time.Time) {
+	e.once.Do(func() {
+		e.ok = ok
+		e.token = token
+		e.tokenExp = tokenExp
+		close(e.done)
+	})
+}
+
 // usedStates 记录已使用的 state，防止回调被重放。
 type usedStates struct {
 	mu sync.Mutex
-	m  map[string]time.Time
+	m  map[string]*usedStateEntry
 }
 
-// consume 首次出现返回 true；同时清理已过期的记录。
-func (u *usedStates) consume(key string, ttl time.Duration) bool {
+// consume 首次出现返回 (entry, true)；同时清理已过期的记录。
+func (u *usedStates) consume(key string, ttl time.Duration) (*usedStateEntry, bool) {
 	u.mu.Lock()
 	defer u.mu.Unlock()
 	now := time.Now()
-	for k, exp := range u.m {
-		if now.After(exp) {
+	for k, e := range u.m {
+		if now.After(e.exp) {
 			delete(u.m, k)
 		}
 	}
-	if _, seen := u.m[key]; seen {
-		return false
+	if e, seen := u.m[key]; seen {
+		return e, false
 	}
 	if u.m == nil {
-		u.m = map[string]time.Time{}
+		u.m = map[string]*usedStateEntry{}
 	}
-	u.m[key] = now.Add(ttl)
-	return true
+	e := &usedStateEntry{
+		exp:  now.Add(ttl),
+		done: make(chan struct{}),
+	}
+	u.m[key] = e
+	return e, true
 }
 
 // loginSecret 由会话密钥派生，避免 state 与会话令牌共用同一把密钥。
@@ -160,7 +183,8 @@ func (a *App) handleThirdCallback(w http.ResponseWriter, r *http.Request) {
 		loginFailure(w, r, "登录状态无效: "+err.Error())
 		return
 	}
-	if !a.loginUsed.consume(rawState, loginStateTTL) {
+	entry, first := a.loginUsed.consume(rawState, loginStateTTL)
+	if !first {
 		// 同一次登录的回调被重复请求（浏览器、前置反代或身份提供方页面重发），而浏览器已经带着有效会话：
 		// 第一次回调已登录成功，直接回到管理界面，不再在登录页提示错误。回放不会签发新会话。
 		if c, err := r.Cookie(auth.CookieName); err == nil {
@@ -169,9 +193,32 @@ func (a *App) handleThirdCallback(w http.ResponseWriter, r *http.Request) {
 				return
 			}
 		}
+		// 并发重复回调可能在首次回调完成前到达，若持有同一浏览器的 nonce，等待首次回调结果并复用已签发会话。
+		if c, err := r.Cookie(loginNonceCookie); err == nil && hmac.Equal([]byte(c.Value), []byte(st.Nonce)) {
+			select {
+			case <-entry.done:
+				if entry.ok {
+					http.SetCookie(w, &http.Cookie{Name: loginNonceCookie, Value: "", Path: loginNoncePath, MaxAge: -1})
+					http.SetCookie(w, &http.Cookie{
+						Name: auth.CookieName, Value: entry.token, Path: "/", Expires: entry.tokenExp,
+						HttpOnly: true, SameSite: http.SameSiteStrictMode, Secure: cookieSecure(r) || strings.HasPrefix(cfg.CallbackBase, "https://"),
+					})
+					http.Redirect(w, r, "/", http.StatusFound)
+					return
+				}
+			case <-r.Context().Done():
+				return
+			}
+		}
 		loginFailure(w, r, "登录状态已使用，请重新登录")
 		return
 	}
+	finished := false
+	defer func() {
+		if !finished {
+			entry.finish(false, "", time.Time{})
+		}
+	}()
 	// state 必须由发起登录的同一浏览器使用，防止把他人的授权码注入受害者浏览器
 	c, err := r.Cookie(loginNonceCookie)
 	if err != nil || !hmac.Equal([]byte(c.Value), []byte(st.Nonce)) {
@@ -208,6 +255,8 @@ func (a *App) handleThirdCallback(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	token, exp := a.auth.Issue()
+	finished = true
+	entry.finish(true, token, exp)
 	// 整页跳转带的是浏览器自身的语言，不代表界面语言，不在这里记录；进入管理界面后由前端上报
 	a.sysLogs.Add(logbuf.LevelInfo, "auth", "通过第三方登录 "+id.String()+" 从 "+ip+" 登录")
 	a.audit.Record(audit.Entry{Actor: id.String(), IP: ip, Via: audit.Via(r), Category: audit.CategoryLogin, Method: "GET", Path: thirdauth.CallbackPath, Status: http.StatusFound, Detail: "第三方登录"})
